@@ -74,8 +74,12 @@ def consolidar(zips_subidos: list, nombre_csv: str) -> tuple[pd.DataFrame, list]
     return consolidado, log
 
 
-def exportar_excel(df: pd.DataFrame, titulo: str) -> bytes:
-    """Genera el Excel formateado y lo devuelve como bytes (en memoria)."""
+def exportar_excel(df: pd.DataFrame, titulo: str, modo_sgr: bool = False) -> bytes:
+    """Genera el Excel formateado y lo devuelve como bytes (en memoria).
+
+    Si modo_sgr=True, agrega a la derecha de los datos una tabla resumen
+    con Total Neto Gravado por mes (suma con fórmula SUMIFS).
+    """
     df = df.copy()
 
     # Parsear fechas a datetime real (los CSV las traen como string ISO).
@@ -84,9 +88,10 @@ def exportar_excel(df: pd.DataFrame, titulo: str) -> bytes:
     for col in cols_fecha_originales:
         df[col] = pd.to_datetime(df[col], errors="coerce")
 
-    # Columna MES (último día del mes de emisión) en posición A.
+    # Reservamos la columna MES en posición A. Las celdas se rellenan abajo
+    # con una fórmula EOMONTH (FIN.MES en Excel argentino).
     if "Fecha de Emisión" in df.columns:
-        df.insert(0, "MES", df["Fecha de Emisión"] + pd.offsets.MonthEnd(0))
+        df.insert(0, "MES", pd.NaT)
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -94,10 +99,13 @@ def exportar_excel(df: pd.DataFrame, titulo: str) -> bytes:
 
     COLOR_HEADER_IVA = "102250"   # navy corporativo
     COLOR_HEADER_MES = "1595BC"   # cyan corporativo
+    COLOR_TOTAL_BG = "D9D9D9"     # gris claro para fila TOTAL
     font_hdr = Font(name="Arial", bold=True, size=10, color="FFFFFF")
     font_dat = Font(name="Arial", size=10)
+    font_total = Font(name="Arial", bold=True, size=10)
     fill_iva = PatternFill("solid", start_color=COLOR_HEADER_IVA, end_color=COLOR_HEADER_IVA)
     fill_mes = PatternFill("solid", start_color=COLOR_HEADER_MES, end_color=COLOR_HEADER_MES)
+    fill_total = PatternFill("solid", start_color=COLOR_TOTAL_BG, end_color=COLOR_TOTAL_BG)
     align_c = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
     # Encabezados
@@ -108,6 +116,7 @@ def exportar_excel(df: pd.DataFrame, titulo: str) -> bytes:
         cell.alignment = align_c
     ws.row_dimensions[1].height = 32
 
+    cols_doc = {"Nro. Doc. Comprador", "Nro. Doc. Vendedor"}
     cols_num = {
         col for col in df.columns
         if any(kw in col for kw in ["Importe", "Neto", "Total", "Crédito", "Tipo de Cambio"])
@@ -121,20 +130,34 @@ def exportar_excel(df: pd.DataFrame, titulo: str) -> bytes:
             cell = ws.cell(row=row_idx, column=col_idx)
             cell.font = font_dat
 
+            # MES es fórmula viva referenciando Fecha de Emisión en col B.
+            # openpyxl guarda EOMONTH; Excel-AR la muestra como FIN.MES.
+            if col_name == "MES":
+                cell.value = f"=EOMONTH(B{row_idx},0)"
+                cell.number_format = "DD/MM/YYYY"
+                continue
+
             if pd.isna(value) if not isinstance(value, str) else str(value).strip() in ("", "nan"):
                 cell.value = None
+                continue
+
+            if col_name in cols_doc:
+                try:
+                    cell.value = int(str(value).strip())
+                    cell.number_format = "0"
+                except (ValueError, TypeError):
+                    cell.value = value
+            elif col_name in cols_num:
+                try:
+                    cell.value = float(str(value).replace(",", "."))
+                    cell.number_format = "#,##0.00"
+                except ValueError:
+                    cell.value = value
+            elif col_name in cols_fecha:
+                cell.value = value
+                cell.number_format = "DD/MM/YYYY"
             else:
-                if col_name in cols_num:
-                    try:
-                        cell.value = float(str(value).replace(",", "."))
-                        cell.number_format = "#,##0.00"
-                    except ValueError:
-                        cell.value = value
-                elif col_name in cols_fecha:
-                    cell.value = value
-                    cell.number_format = "DD/MM/YYYY"
-                else:
-                    cell.value = value
+                cell.value = value
 
     # Anchos de columna
     for col_idx, col_name in enumerate(df.columns, start=1):
@@ -143,13 +166,88 @@ def exportar_excel(df: pd.DataFrame, titulo: str) -> bytes:
             ws.column_dimensions[col_letter].width = 32
         elif col_name in cols_fecha:
             ws.column_dimensions[col_letter].width = 14
+        elif col_name in cols_doc:
+            ws.column_dimensions[col_letter].width = 14
         elif col_name in cols_num:
             ws.column_dimensions[col_letter].width = 16
         else:
             ws.column_dimensions[col_letter].width = max(10, min(len(col_name), 20))
 
-    ws.auto_filter.ref = ws.dimensions
-    ws.freeze_panes = "A2"
+    # Auto-filter limitado a las columnas de datos (sin tabla resumen).
+    n_filas_datos = len(df)
+    if len(df.columns) > 0:
+        data_end_letter = get_column_letter(len(df.columns))
+        ws.auto_filter.ref = f"A1:{data_end_letter}{max(n_filas_datos + 1, 2)}"
+        ws.freeze_panes = "A2"
+
+    # --- Tabla resumen (modo SGR) -------------------------------------------
+    if (
+        modo_sgr
+        and not df.empty
+        and "Fecha de Emisión" in df.columns
+        and "Total Neto Gravado" in df.columns
+    ):
+        fechas = pd.to_datetime(df["Fecha de Emisión"], errors="coerce").dropna()
+        fines_mes = sorted(
+            {pd.Timestamp(x).to_pydatetime()
+             for x in (fechas + pd.offsets.MonthEnd(0)).unique()}
+        )
+
+        if fines_mes:
+            ultima_col_datos = len(df.columns)
+            col_resumen_mes = ultima_col_datos + 2
+            col_resumen_total = ultima_col_datos + 3
+            col_resumen_mes_letter = get_column_letter(col_resumen_mes)
+            col_resumen_total_letter = get_column_letter(col_resumen_total)
+            col_tng_letter = get_column_letter(
+                df.columns.get_loc("Total Neto Gravado") + 1
+            )
+
+            # Header del resumen (cyan, mismo estilo que MES)
+            for col, label in (
+                (col_resumen_mes, "Mes"),
+                (col_resumen_total, "Total Neto Gravado"),
+            ):
+                c = ws.cell(row=1, column=col, value=label)
+                c.font = font_hdr
+                c.fill = fill_mes
+                c.alignment = align_c
+
+            primer_fila = 2
+            for i, mes_dt in enumerate(fines_mes):
+                row = primer_fila + i
+                cell_mes = ws.cell(row=row, column=col_resumen_mes, value=mes_dt)
+                cell_mes.number_format = '[$-2C0A]mmmm yyyy'
+                cell_mes.font = font_dat
+
+                criterio_ref = f"${col_resumen_mes_letter}${row}"
+                cell_total = ws.cell(
+                    row=row,
+                    column=col_resumen_total,
+                    value=f"=SUMIFS({col_tng_letter}:{col_tng_letter},A:A,{criterio_ref})",
+                )
+                cell_total.number_format = "#,##0.00"
+                cell_total.font = font_dat
+
+            fila_total = primer_fila + len(fines_mes)
+            cell_lbl = ws.cell(row=fila_total, column=col_resumen_mes, value="TOTAL")
+            cell_lbl.font = font_total
+            cell_lbl.fill = fill_total
+
+            cell_sum = ws.cell(
+                row=fila_total,
+                column=col_resumen_total,
+                value=(
+                    f"=SUM({col_resumen_total_letter}{primer_fila}:"
+                    f"{col_resumen_total_letter}{primer_fila + len(fines_mes) - 1})"
+                ),
+            )
+            cell_sum.number_format = "#,##0.00"
+            cell_sum.font = font_total
+            cell_sum.fill = fill_total
+
+            ws.column_dimensions[col_resumen_mes_letter].width = 18
+            ws.column_dimensions[col_resumen_total_letter].width = 18
 
     # Guardar a bytes
     buffer = io.BytesIO()
@@ -197,14 +295,27 @@ archivos = st.file_uploader(
 if archivos:
     st.caption(f"📦 {len(archivos)} archivo(s) cargado(s).")
 
+modo_sgr = st.checkbox(
+    "Es para legajo SGR",
+    value=False,
+    help="Si lo tildás, los Excel descargados van a incluir una tabla "
+         "resumen con Total Neto Gravado por mes, lista para auditoría.",
+)
+
 procesar = st.button("Procesar", type="primary", disabled=not archivos)
 
 if procesar:
     with st.spinner("Procesando ZIPs..."):
         df_ventas, log_ventas = consolidar(archivos, "comprobantes_ventas.csv")
         df_compras, log_compras = consolidar(archivos, "comprobantes_compras.csv")
-        xlsx_ventas = exportar_excel(df_ventas, "Ventas") if not df_ventas.empty else None
-        xlsx_compras = exportar_excel(df_compras, "Compras") if not df_compras.empty else None
+        xlsx_ventas = (
+            exportar_excel(df_ventas, "Ventas", modo_sgr=modo_sgr)
+            if not df_ventas.empty else None
+        )
+        xlsx_compras = (
+            exportar_excel(df_compras, "Compras", modo_sgr=modo_sgr)
+            if not df_compras.empty else None
+        )
 
     st.session_state.iva_resultados = {
         "df_ventas": df_ventas,
@@ -213,6 +324,7 @@ if procesar:
         "log_compras": log_compras,
         "xlsx_ventas": xlsx_ventas,
         "xlsx_compras": xlsx_compras,
+        "modo_sgr": modo_sgr,
     }
 
 # Render desde session_state — sobrevive a los reruns que dispara cada
@@ -259,6 +371,8 @@ if st.session_state.iva_resultados:
                 use_container_width=True,
                 key="dl_iva_ventas",
             )
+            if res.get("modo_sgr"):
+                st.caption("Incluye tabla resumen por mes a la derecha de los datos.")
             with st.expander("Vista previa"):
                 st.dataframe(df_ventas.head(50), use_container_width=True)
         else:
@@ -276,6 +390,8 @@ if st.session_state.iva_resultados:
                 use_container_width=True,
                 key="dl_iva_compras",
             )
+            if res.get("modo_sgr"):
+                st.caption("Incluye tabla resumen por mes a la derecha de los datos.")
             with st.expander("Vista previa"):
                 st.dataframe(df_compras.head(50), use_container_width=True)
         else:
