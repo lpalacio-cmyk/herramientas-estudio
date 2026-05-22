@@ -2,19 +2,20 @@
 Procesador Asientos ONVIO — versión web
 ---------------------------------------
 Conversión del script transformador_onvio.py a Streamlit.
-Mantiene la lógica original (melt + validación de partida doble) y agrega
+Mantiene la lógica original (melt + validación de partida doble) y ofrece
 dos formas de cargar datos:
-  1. Grilla editable embebida (pegado directo desde Excel con Ctrl+V).
-  2. Subir un archivo Excel (mismo formato que el .bat usaba).
+  1. Pegar el bloque copiado desde Excel (encabezado + filas).
+  2. Subir un archivo Excel.
 
-Las columnas de meses en la grilla son de texto libre, así aceptan cualquier
-formato de número que se pegue desde Excel: argentino (487.000,66), anglo
-(487000.66), contable (paréntesis para negativos), con o sin símbolo de moneda.
+Las columnas de meses se leen de los propios encabezados pegados/subidos, no
+hay configuración de período aparte. Los montos aceptan formato argentino
+(487.000,66), anglo (487000.66), contable con paréntesis para negativos
+(con o sin símbolo de moneda).
 """
 
 import io
-from datetime import datetime, date
 from calendar import monthrange
+from datetime import date, datetime
 
 import pandas as pd
 import streamlit as st
@@ -179,25 +180,14 @@ def df_a_excel_bytes(df: pd.DataFrame) -> bytes:
     return buffer.getvalue()
 
 
-def fin_de_mes(anio: int, mes: int) -> date:
-    """Devuelve el último día del mes."""
-    return date(anio, mes, monthrange(anio, mes)[1])
-
-
-MESES_ES = [
-    "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
-    "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre",
-]
-
-
-def columnas_desde_meses(anio: int, meses: list[int]) -> list[str]:
-    """Genera columnas dd/mm/yyyy (fin de mes) para los meses dados, en orden calendario."""
-    return [fin_de_mes(anio, m).strftime("%d/%m/%Y") for m in sorted(meses)]
-
-
-def generar_modelo_excel(anio: int, cols_meses: list[str]) -> bytes:
-    """Modelo Excel con Código, Concepto y una columna por mes, más dos filas
-    de ejemplo balanceadas entre sí."""
+def generar_modelo_excel(anio: int) -> bytes:
+    """Modelo Excel con Código, Concepto y 12 columnas (fin de mes del año
+    dado), más dos filas de ejemplo balanceadas entre sí. El usuario ajusta
+    las fechas o borra columnas según su período."""
+    cols_meses = [
+        date(anio, m, monthrange(anio, m)[1]).strftime("%d/%m/%Y")
+        for m in range(1, 13)
+    ]
     monto_ejemplo = 100000
     fila1 = {"Código": "1.1.03.02.02",
              "Concepto": "Deudores Varios (EJEMPLO - reemplazá esta fila)"}
@@ -228,165 +218,81 @@ st.markdown(
 with st.expander("¿Cómo lo uso?"):
     st.markdown(
         """
-        Tenés dos formas, elegí la que te resulte más cómoda:
+        Dos formas, elegí la que te resulte más cómoda:
 
-        **🟢 Pegar en grilla** (más rápido para asientos chicos)
-        1. Configurá el período fiscal (año y mes de inicio).
-        2. Copiá las celdas de tu papel de trabajo en Excel — solo los datos,
-           sin los encabezados.
-        3. Hacé clic en la primera celda vacía de la grilla y pegá con `Ctrl+V`.
-        4. Apretá **Procesar**.
+        **📋 Pegar desde Excel** (más rápido, sin archivos)
+        1. En tu papel de trabajo en Excel, seleccioná el bloque completo
+           (encabezado + filas).
+        2. Copialo con `Ctrl+C`.
+        3. Pegalo en el cuadro de texto y apretá Procesar.
 
-        **🔵 Subir Excel** (igual que con el .bat de antes)
-        1. Pegá los datos en tu Excel molde habitual y guardalo.
-        2. Subilo en la pestaña correspondiente.
-        3. Apretá **Procesar**.
+        **📁 Subir archivo Excel** (cuando ya tenés el papel guardado como archivo)
+        1. Subí el Excel del papel de trabajo.
+        2. Indicá el nombre de la hoja si no es `Hoja1`.
+        3. Apretá Procesar.
 
-        Si algún asiento no balancea (suma distinta de cero en un mes),
-        la herramienta te avisa y **no genera el archivo**.
+        En ambos casos las columnas de meses son las que vengan en tu papel
+        — no hay que configurar período ni meses por separado. Soporta
+        cualquier combinación: año calendario completo, ejercicios fiscales
+        cross-year o meses sueltos.
 
-        💡 Los montos en la grilla aceptan cualquier formato: **argentino**
-        (`487.000,66`), **anglo** (`487000.66`), o **contable** con paréntesis
-        para negativos (`(487.000,66)`).
+        Si algún asiento no balancea, la herramienta avisa y **no genera el
+        archivo**.
+
+        💡 Los montos aceptan formato argentino (`487.000,66`), anglo
+        (`487000.66`) o contable con paréntesis (`(487.000,66)`).
         """
     )
 
-# --- Configuración del período ---
-st.subheader("1. Configurar período")
-
-anio_actual = datetime.now().year
-col_a, col_b = st.columns([1, 3])
-
-with col_a:
-    anio = st.number_input(
-        "Año fiscal",
-        min_value=2015,
-        max_value=anio_actual + 1,
-        value=anio_actual - 1,
-        step=1,
-        help="Año del que son los asientos.",
-    )
-
-with col_b:
-    meses_seleccionados_nombres = st.multiselect(
-        "Meses a incluir",
-        MESES_ES,
-        default=MESES_ES,
-        help="Tildá solo los meses que vas a cargar. Default: los 12.",
-    )
-    st.caption(
-        "Para ejercicios que cruzan dos años calendario, usá la solapa "
-        "'Subir Excel' con los headers de fecha que necesites."
-    )
-
-meses_numeros = sorted(MESES_ES.index(m) + 1 for m in meses_seleccionados_nombres)
-cols_meses = columnas_desde_meses(int(anio), meses_numeros)
-
-if cols_meses:
-    st.caption(f"📅 Columnas que se van a generar: {' · '.join(cols_meses)}")
-else:
-    st.warning("Seleccioná al menos un mes para poder cargar el asiento.")
-
-st.divider()
-
 # --- Carga de datos ---
-st.subheader("2. Cargar el asiento")
+st.subheader("1. Cargar el asiento")
 
-tab_grilla, tab_excel = st.tabs(["🟢 Pegar en grilla", "🔵 Subir Excel"])
+tab_grilla, tab_excel = st.tabs(["📋 Pegar desde Excel", "📁 Subir archivo Excel"])
 
 df_resultado = None
 mensaje = None
 
-# ----- TAB 1: GRILLA EDITABLE -----
+# ----- TAB 1: PEGAR DESDE EXCEL -----
 with tab_grilla:
-    if not cols_meses:
-        st.info("Configurá al menos un mes arriba para usar la grilla.")
-    else:
-        st.markdown(
-            "Hacé clic en la primera celda vacía y pegá con `Ctrl+V` los datos "
-            "copiados desde Excel. Si te quedan cortas las filas, usá el botón "
-            "**+10 filas** debajo de la grilla."
-        )
-        st.caption(
-            "✓ Acepta números en formato argentino (487.000,66), anglo (487000.66) "
-            "o contable con paréntesis para negativos."
-        )
+    st.markdown(
+        "Pegá acá el bloque completo desde tu papel de trabajo en Excel: "
+        "la fila de encabezado (Código, Concepto, y las fechas de cada mes) "
+        "más las filas con los datos."
+    )
+    st.caption(
+        "En Excel: seleccioná el bloque (`Ctrl+Shift+Fin` desde la celda "
+        "'Código'), copiá con `Ctrl+C`, y pegá acá abajo con `Ctrl+V`."
+    )
 
-        columnas = ["Código", "Concepto"] + cols_meses
+    texto_pegado = st.text_area(
+        "Contenido pegado",
+        height=300,
+        placeholder=(
+            "Código\tConcepto\t31/01/2025\t28/02/2025\t31/03/2025\n"
+            "1.1.03.02.02\tDeudores Varios\t487000.66\t500150.08\t499002.87\n"
+            "4.1.01.03.04\tVentas\t-487000.66\t-500150.08\t-499002.87"
+        ),
+        key="texto_pegado_onvio",
+    )
 
-        # Persistencia: si cambia el período (columnas), resetear la grilla.
-        period_key = f"{int(anio)}|{','.join(cols_meses)}"
-        if (
-            st.session_state.get("onvio_period_key") != period_key
-            or "onvio_grilla_df" not in st.session_state
-        ):
-            st.session_state.onvio_period_key = period_key
-            st.session_state.onvio_grilla_df = pd.DataFrame(
-                {col: [""] * 30 for col in columnas}
-            )
-            # Limpiar estado anterior del data_editor (clave dinámica abajo
-            # cubre esto, pero por las dudas).
-            st.session_state.pop("grilla_onvio", None)
-
-        # Configuración de columnas — TODAS de texto para aceptar cualquier formato
-        column_config = {
-            "Código": st.column_config.TextColumn(
-                "Código",
-                help="Código de cuenta contable (ej: 1.1.03.02.02)",
-                width="medium",
-                default="",
-            ),
-            "Concepto": st.column_config.TextColumn(
-                "Concepto",
-                help="Descripción de la cuenta",
-                width="large",
-                default="",
-            ),
-        }
-        for col_mes in cols_meses:
-            column_config[col_mes] = st.column_config.TextColumn(
-                col_mes,
-                help=f"Monto del mes {col_mes}. Acepta 487.000,66 o 487000.66",
-                width="medium",
-                default="",
-            )
-
-        # Clave dependiente del nro de filas → fuerza re-render limpio
-        # cuando se agregan filas con el botón +10.
-        editor_key = f"grilla_onvio__{len(st.session_state.onvio_grilla_df)}__{period_key}"
-
-        df_editado = st.data_editor(
-            st.session_state.onvio_grilla_df,
-            column_config=column_config,
-            num_rows="fixed",
-            use_container_width=True,
-            hide_index=True,
-            key=editor_key,
-        )
-
-        # Reemplazar None por "" para que no se vea el texto "None" en celdas
-        # borradas y para no contaminar el parser.
-        df_editado = df_editado.fillna("")
-
-        # Mantener sincronizado lo editado para el próximo rerender
-        st.session_state.onvio_grilla_df = df_editado
-
-        col_btn_more, col_btn_proc = st.columns([1, 3])
-        with col_btn_more:
-            if st.button("➕ +10 filas", key="btn_mas_filas"):
-                st.session_state.onvio_grilla_df = pd.concat(
-                    [
-                        df_editado,
-                        pd.DataFrame({col: [""] * 10 for col in columnas}),
-                    ],
-                    ignore_index=True,
+    if st.button("Procesar contenido pegado", type="primary", key="btn_pegado"):
+        if not texto_pegado.strip():
+            mensaje = "Pegá primero el contenido desde Excel."
+        else:
+            try:
+                df_pegado = pd.read_csv(
+                    io.StringIO(texto_pegado),
+                    sep="\t",
+                    dtype=str,
+                    skip_blank_lines=True,
                 )
-                st.rerun()
-
-        with col_btn_proc:
-            if st.button("Procesar (grilla)", type="primary", key="btn_grilla"):
+                df_pegado.columns = [str(c).strip() for c in df_pegado.columns]
+                if "Código" in df_pegado.columns:
+                    df_pegado["Código"] = df_pegado["Código"].astype(str).str.strip()
                 with st.spinner("Procesando..."):
-                    df_resultado, mensaje = transformar(df_editado)
+                    df_resultado, mensaje = transformar(df_pegado)
+            except Exception as e:
+                mensaje = f"No pude interpretar el contenido pegado: {e}"
 
 # ----- TAB 2: SUBIR EXCEL -----
 with tab_excel:
@@ -396,17 +302,15 @@ with tab_excel:
         "y una columna por mes."
     )
 
-    if cols_meses:
-        st.download_button(
-            label="⬇️ Descargar modelo Excel",
-            data=generar_modelo_excel(int(anio), cols_meses),
-            file_name=f"Modelo_asiento_ONVIO_{int(anio)}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            help="Descargá la plantilla con las columnas del período configurado y dos filas de ejemplo balanceadas.",
-            key="btn_descargar_modelo",
-        )
-    else:
-        st.info("Configurá al menos un mes arriba para descargar el modelo.")
+    anio_modelo = datetime.now().year
+    st.download_button(
+        label="⬇️ Descargar modelo Excel",
+        data=generar_modelo_excel(anio_modelo),
+        file_name=f"Modelo_asiento_ONVIO_{anio_modelo}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        help="Plantilla con Código, Concepto y 12 columnas (fin de mes del año actual) y dos filas de ejemplo balanceadas. Ajustá fechas y agregá/borrá columnas según tu período.",
+        key="btn_descargar_modelo",
+    )
 
     archivo = st.file_uploader(
         "Excel del asiento",
@@ -441,7 +345,7 @@ with tab_excel:
 
 if mensaje is not None:
     st.divider()
-    st.subheader("3. Resultado")
+    st.subheader("2. Resultado")
 
     if df_resultado is not None:
         st.success(f"✅ Asiento balanceado correctamente. {len(df_resultado)} líneas generadas.")
