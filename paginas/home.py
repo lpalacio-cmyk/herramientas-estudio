@@ -43,6 +43,13 @@ st.html("""
 <span class="tool-card-tag">Reemplaza carga manual</span>
 </div>
 
+<div class="tool-card">
+<div class="tool-card-icon">🏦</div>
+<h3>Central de Deudores BCRA</h3>
+<p>Ingresás un CUIT y consultás situación crediticia actual, histórico con gráfico por situación y cheques rechazados. Descarga de informe Excel con cuatro solapas.</p>
+<span class="tool-card-tag">API BCRA</span>
+</div>
+
 </div>
 """)
 
