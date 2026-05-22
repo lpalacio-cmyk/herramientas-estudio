@@ -20,6 +20,8 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 import xlsxwriter  # noqa: F401  - asegura dependencia explicita
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 
 # === CONFIG ================================================================
@@ -115,15 +117,38 @@ def check_mark(val) -> str:
 
 # === API ===================================================================
 
+# Sesión con reintentos automáticos. urllib3 maneja el backoff (1s, 2s) y
+# decide qué reintentar; 404 y 400 quedan fuera de status_forcelist así que
+# pasan tal cual. Connection reset / timeouts se reintentan al ser
+# transport-level (Retry los cubre por defecto).
+_retry = Retry(
+    total=3,
+    connect=3,
+    read=3,
+    status=3,
+    backoff_factor=1,
+    status_forcelist=[502, 503, 504],
+    allowed_methods=["GET"],
+    raise_on_status=False,
+)
+_adapter = HTTPAdapter(max_retries=_retry)
+_session = requests.Session()
+_session.mount("https://", _adapter)
+_session.mount("http://", _adapter)
+
+
 def _consultar(endpoint: str, cuit: str) -> tuple[int, dict | None]:
     """Devuelve (status_code, payload). payload=None si no hay body JSON."""
     url = f"{API_BASE}/{endpoint}/{cuit}"
-    resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+    resp = _session.get(url, headers=HEADERS, timeout=TIMEOUT)
     try:
         data = resp.json() if resp.content else None
     except ValueError:
         data = None
     return resp.status_code, data
+
+
+MSG_BCRA_CAIDO = "El BCRA no respondió tras 3 intentos. Probá nuevamente en unos minutos."
 
 
 def consultar_bcra(cuit: str) -> dict:
@@ -148,11 +173,13 @@ def consultar_bcra(cuit: str) -> dict:
         elif st_d == 404:
             out["deudas_404"] = True
         elif st_d >= 500:
-            out["errores"].append("BCRA no responde en este momento. Reintentá en unos minutos.")
+            out["errores"].append(MSG_BCRA_CAIDO)
         else:
             out["errores"].append(f"Error consultando Deudas (HTTP {st_d}).")
     except requests.Timeout:
-        out["errores"].append("BCRA no responde en este momento. Reintentá en unos minutos.")
+        out["errores"].append(MSG_BCRA_CAIDO)
+    except requests.ConnectionError:
+        out["errores"].append(MSG_BCRA_CAIDO)
     except requests.RequestException as exc:
         out["errores"].append(f"Error de red consultando Deudas: {exc}")
 
