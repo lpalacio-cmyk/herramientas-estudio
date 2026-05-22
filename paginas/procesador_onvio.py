@@ -184,15 +184,34 @@ def fin_de_mes(anio: int, mes: int) -> date:
     return date(anio, mes, monthrange(anio, mes)[1])
 
 
-def generar_columnas_meses(anio_inicio: int, mes_inicio: int, cantidad: int) -> list[str]:
-    """Genera N columnas de fecha de fin de mes empezando desde un mes/año."""
-    cols = []
-    for i in range(cantidad):
-        m = mes_inicio + i
-        a = anio_inicio + (m - 1) // 12
-        m = ((m - 1) % 12) + 1
-        cols.append(fin_de_mes(a, m).strftime("%d/%m/%Y"))
-    return cols
+MESES_ES = [
+    "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+    "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre",
+]
+
+
+def columnas_desde_meses(anio: int, meses: list[int]) -> list[str]:
+    """Genera columnas dd/mm/yyyy (fin de mes) para los meses dados, en orden calendario."""
+    return [fin_de_mes(anio, m).strftime("%d/%m/%Y") for m in sorted(meses)]
+
+
+def generar_modelo_excel(anio: int, cols_meses: list[str]) -> bytes:
+    """Modelo Excel con Código, Concepto y una columna por mes, más dos filas
+    de ejemplo balanceadas entre sí."""
+    monto_ejemplo = 100000
+    fila1 = {"Código": "1.1.03.02.02",
+             "Concepto": "Deudores Varios (EJEMPLO - reemplazá esta fila)"}
+    fila2 = {"Código": "4.1.01.03.04",
+             "Concepto": "Ventas (EJEMPLO - reemplazá esta fila)"}
+    for c in cols_meses:
+        fila1[c] = monto_ejemplo
+        fila2[c] = -monto_ejemplo
+    df = pd.DataFrame([fila1, fila2])
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Hoja1")
+    buffer.seek(0)
+    return buffer.getvalue()
 
 
 # ============================================================
@@ -235,8 +254,8 @@ with st.expander("¿Cómo lo uso?"):
 # --- Configuración del período ---
 st.subheader("1. Configurar período")
 
-col_a, col_b, col_c = st.columns([1, 1, 2])
 anio_actual = datetime.now().year
+col_a, col_b = st.columns([1, 3])
 
 with col_a:
     anio = st.number_input(
@@ -249,29 +268,24 @@ with col_a:
     )
 
 with col_b:
-    meses_es = [
-        "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
-        "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre",
-    ]
-    mes_inicio_nombre = st.selectbox(
-        "Primer mes",
-        meses_es,
-        index=0,
-        help="Para años fiscales no calendario, elegí el mes de inicio.",
+    meses_seleccionados_nombres = st.multiselect(
+        "Meses a incluir",
+        MESES_ES,
+        default=MESES_ES,
+        help="Tildá solo los meses que vas a cargar. Default: los 12.",
     )
-    mes_inicio = meses_es.index(mes_inicio_nombre) + 1
-
-with col_c:
-    cantidad_meses = st.slider(
-        "Cantidad de meses",
-        min_value=1,
-        max_value=12,
-        value=12,
-        help="Cuántos meses tiene el ejercicio. Casi siempre 12.",
+    st.caption(
+        "Para ejercicios que cruzan dos años calendario, usá la solapa "
+        "'Subir Excel' con los headers de fecha que necesites."
     )
 
-cols_meses = generar_columnas_meses(int(anio), mes_inicio, cantidad_meses)
-st.caption(f"📅 Columnas que se van a generar: {' · '.join(cols_meses)}")
+meses_numeros = sorted(MESES_ES.index(m) + 1 for m in meses_seleccionados_nombres)
+cols_meses = columnas_desde_meses(int(anio), meses_numeros)
+
+if cols_meses:
+    st.caption(f"📅 Columnas que se van a generar: {' · '.join(cols_meses)}")
+else:
+    st.warning("Seleccioná al menos un mes para poder cargar el asiento.")
 
 st.divider()
 
@@ -285,52 +299,94 @@ mensaje = None
 
 # ----- TAB 1: GRILLA EDITABLE -----
 with tab_grilla:
-    st.markdown(
-        "Hacé clic en la primera celda vacía y pegá con `Ctrl+V` los datos "
-        "copiados desde Excel. Podés agregar más filas con el `+` que aparece "
-        "abajo a la derecha de la grilla."
-    )
-    st.caption(
-        "✓ Acepta números en formato argentino (487.000,66), anglo (487000.66) "
-        "o contable con paréntesis para negativos."
-    )
-
-    # DataFrame inicial vacío
-    columnas = ["Código", "Concepto"] + cols_meses
-    df_inicial = pd.DataFrame({col: [""] * 5 for col in columnas})
-
-    # Configuración de columnas — TODAS de texto para aceptar cualquier formato
-    column_config = {
-        "Código": st.column_config.TextColumn(
-            "Código",
-            help="Código de cuenta contable (ej: 1.1.03.02.02)",
-            width="medium",
-        ),
-        "Concepto": st.column_config.TextColumn(
-            "Concepto",
-            help="Descripción de la cuenta",
-            width="large",
-        ),
-    }
-    for col_mes in cols_meses:
-        column_config[col_mes] = st.column_config.TextColumn(
-            col_mes,
-            help=f"Monto del mes {col_mes}. Acepta 487.000,66 o 487000.66",
-            width="small",
+    if not cols_meses:
+        st.info("Configurá al menos un mes arriba para usar la grilla.")
+    else:
+        st.markdown(
+            "Hacé clic en la primera celda vacía y pegá con `Ctrl+V` los datos "
+            "copiados desde Excel. Si te quedan cortas las filas, usá el botón "
+            "**+10 filas** debajo de la grilla."
+        )
+        st.caption(
+            "✓ Acepta números en formato argentino (487.000,66), anglo (487000.66) "
+            "o contable con paréntesis para negativos."
         )
 
-    df_editado = st.data_editor(
-        df_inicial,
-        column_config=column_config,
-        num_rows="dynamic",
-        use_container_width=True,
-        hide_index=True,
-        key="grilla_onvio",
-    )
+        columnas = ["Código", "Concepto"] + cols_meses
 
-    if st.button("Procesar (grilla)", type="primary", key="btn_grilla"):
-        with st.spinner("Procesando..."):
-            df_resultado, mensaje = transformar(df_editado)
+        # Persistencia: si cambia el período (columnas), resetear la grilla.
+        period_key = f"{int(anio)}|{','.join(cols_meses)}"
+        if (
+            st.session_state.get("onvio_period_key") != period_key
+            or "onvio_grilla_df" not in st.session_state
+        ):
+            st.session_state.onvio_period_key = period_key
+            st.session_state.onvio_grilla_df = pd.DataFrame(
+                {col: [""] * 30 for col in columnas}
+            )
+            # Limpiar estado anterior del data_editor (clave dinámica abajo
+            # cubre esto, pero por las dudas).
+            st.session_state.pop("grilla_onvio", None)
+
+        # Configuración de columnas — TODAS de texto para aceptar cualquier formato
+        column_config = {
+            "Código": st.column_config.TextColumn(
+                "Código",
+                help="Código de cuenta contable (ej: 1.1.03.02.02)",
+                width="medium",
+                default="",
+            ),
+            "Concepto": st.column_config.TextColumn(
+                "Concepto",
+                help="Descripción de la cuenta",
+                width="large",
+                default="",
+            ),
+        }
+        for col_mes in cols_meses:
+            column_config[col_mes] = st.column_config.TextColumn(
+                col_mes,
+                help=f"Monto del mes {col_mes}. Acepta 487.000,66 o 487000.66",
+                width="medium",
+                default="",
+            )
+
+        # Clave dependiente del nro de filas → fuerza re-render limpio
+        # cuando se agregan filas con el botón +10.
+        editor_key = f"grilla_onvio__{len(st.session_state.onvio_grilla_df)}__{period_key}"
+
+        df_editado = st.data_editor(
+            st.session_state.onvio_grilla_df,
+            column_config=column_config,
+            num_rows="fixed",
+            use_container_width=True,
+            hide_index=True,
+            key=editor_key,
+        )
+
+        # Reemplazar None por "" para que no se vea el texto "None" en celdas
+        # borradas y para no contaminar el parser.
+        df_editado = df_editado.fillna("")
+
+        # Mantener sincronizado lo editado para el próximo rerender
+        st.session_state.onvio_grilla_df = df_editado
+
+        col_btn_more, col_btn_proc = st.columns([1, 3])
+        with col_btn_more:
+            if st.button("➕ +10 filas", key="btn_mas_filas"):
+                st.session_state.onvio_grilla_df = pd.concat(
+                    [
+                        df_editado,
+                        pd.DataFrame({col: [""] * 10 for col in columnas}),
+                    ],
+                    ignore_index=True,
+                )
+                st.rerun()
+
+        with col_btn_proc:
+            if st.button("Procesar (grilla)", type="primary", key="btn_grilla"):
+                with st.spinner("Procesando..."):
+                    df_resultado, mensaje = transformar(df_editado)
 
 # ----- TAB 2: SUBIR EXCEL -----
 with tab_excel:
@@ -339,6 +395,18 @@ with tab_excel:
         "`.bat`). Tiene que tener una hoja con las columnas Código, Concepto "
         "y una columna por mes."
     )
+
+    if cols_meses:
+        st.download_button(
+            label="⬇️ Descargar modelo Excel",
+            data=generar_modelo_excel(int(anio), cols_meses),
+            file_name=f"Modelo_asiento_ONVIO_{int(anio)}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            help="Descargá la plantilla con las columnas del período configurado y dos filas de ejemplo balanceadas.",
+            key="btn_descargar_modelo",
+        )
+    else:
+        st.info("Configurá al menos un mes arriba para descargar el modelo.")
 
     archivo = st.file_uploader(
         "Excel del asiento",
@@ -359,6 +427,9 @@ with tab_excel:
                 c.strftime("%d/%m/%Y") if isinstance(c, (datetime, pd.Timestamp)) else c
                 for c in df_subido.columns
             ]
+            # Preservar códigos exactos (1.1.03.02.02, 1.1.3/01/01, etc.)
+            if "Código" in df_subido.columns:
+                df_subido["Código"] = df_subido["Código"].astype(str).str.strip()
             with st.spinner("Procesando..."):
                 df_resultado, mensaje = transformar(df_subido)
         except Exception as e:
