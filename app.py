@@ -231,6 +231,14 @@ st.markdown(
             background: transparent;
         }
 
+        /* === Ocultar anchor links que Streamlit inyecta al lado de los
+              titulos (st.title / st.header / st.subheader / markdown #) === */
+        [data-testid="stHeaderActionElements"],
+        .stMarkdown a[href^="#"]:has(svg),
+        [data-testid="stMarkdownContainer"] a[href^="#"] {
+            display: none !important;
+        }
+
         /* ============================================================
            Componentes de la pagina HOME (cards, hero, etc)
            ============================================================ */
