@@ -76,21 +76,35 @@ def consolidar(zips_subidos: list, nombre_csv: str) -> tuple[pd.DataFrame, list]
 
 def exportar_excel(df: pd.DataFrame, titulo: str) -> bytes:
     """Genera el Excel formateado y lo devuelve como bytes (en memoria)."""
+    df = df.copy()
+
+    # Parsear fechas a datetime real (los CSV las traen como string ISO).
+    # Sin este paso, openpyxl recibe strings y el number_format no aplica.
+    cols_fecha_originales = [c for c in df.columns if "Fecha" in c]
+    for col in cols_fecha_originales:
+        df[col] = pd.to_datetime(df[col], errors="coerce")
+
+    # Columna MES (último día del mes de emisión) en posición A.
+    if "Fecha de Emisión" in df.columns:
+        df.insert(0, "MES", df["Fecha de Emisión"] + pd.offsets.MonthEnd(0))
+
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = titulo[:31]
 
-    COLOR_HEADER = "1F4E79"
+    COLOR_HEADER_IVA = "102250"   # navy corporativo
+    COLOR_HEADER_MES = "1595BC"   # cyan corporativo
     font_hdr = Font(name="Arial", bold=True, size=10, color="FFFFFF")
     font_dat = Font(name="Arial", size=10)
-    fill_hdr = PatternFill("solid", start_color=COLOR_HEADER, end_color=COLOR_HEADER)
+    fill_iva = PatternFill("solid", start_color=COLOR_HEADER_IVA, end_color=COLOR_HEADER_IVA)
+    fill_mes = PatternFill("solid", start_color=COLOR_HEADER_MES, end_color=COLOR_HEADER_MES)
     align_c = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
     # Encabezados
     for col_idx, header in enumerate(df.columns, start=1):
         cell = ws.cell(row=1, column=col_idx, value=header)
         cell.font = font_hdr
-        cell.fill = fill_hdr
+        cell.fill = fill_mes if header == "MES" else fill_iva
         cell.alignment = align_c
     ws.row_dimensions[1].height = 32
 
@@ -98,7 +112,7 @@ def exportar_excel(df: pd.DataFrame, titulo: str) -> bytes:
         col for col in df.columns
         if any(kw in col for kw in ["Importe", "Neto", "Total", "Crédito", "Tipo de Cambio"])
     }
-    cols_fecha = {col for col in df.columns if "Fecha" in col}
+    cols_fecha = {col for col in df.columns if "Fecha" in col or col == "MES"}
 
     # Datos
     for row_idx, row_data in enumerate(df.itertuples(index=False), start=2):
@@ -127,7 +141,7 @@ def exportar_excel(df: pd.DataFrame, titulo: str) -> bytes:
         col_letter = get_column_letter(col_idx)
         if "Denominación" in col_name:
             ws.column_dimensions[col_letter].width = 32
-        elif "Fecha" in col_name:
+        elif col_name in cols_fecha:
             ws.column_dimensions[col_letter].width = 14
         elif col_name in cols_num:
             ws.column_dimensions[col_letter].width = 16
@@ -170,6 +184,9 @@ with st.expander("¿Cómo lo uso?"):
         """
     )
 
+if "iva_resultados" not in st.session_state:
+    st.session_state.iva_resultados = None
+
 archivos = st.file_uploader(
     "ZIPs del libro IVA",
     type=["zip"],
@@ -186,10 +203,31 @@ if procesar:
     with st.spinner("Procesando ZIPs..."):
         df_ventas, log_ventas = consolidar(archivos, "comprobantes_ventas.csv")
         df_compras, log_compras = consolidar(archivos, "comprobantes_compras.csv")
+        xlsx_ventas = exportar_excel(df_ventas, "Ventas") if not df_ventas.empty else None
+        xlsx_compras = exportar_excel(df_compras, "Compras") if not df_compras.empty else None
+
+    st.session_state.iva_resultados = {
+        "df_ventas": df_ventas,
+        "df_compras": df_compras,
+        "log_ventas": log_ventas,
+        "log_compras": log_compras,
+        "xlsx_ventas": xlsx_ventas,
+        "xlsx_compras": xlsx_compras,
+    }
+
+# Render desde session_state — sobrevive a los reruns que dispara cada
+# download_button.
+if st.session_state.iva_resultados:
+    res = st.session_state.iva_resultados
+    df_ventas = res["df_ventas"]
+    df_compras = res["df_compras"]
+    log_ventas = res["log_ventas"]
+    log_compras = res["log_compras"]
+    xlsx_ventas = res["xlsx_ventas"]
+    xlsx_compras = res["xlsx_compras"]
 
     st.divider()
 
-    # Detalle de procesamiento
     with st.expander("Detalle por archivo", expanded=False):
         col_v, col_c = st.columns(2)
         with col_v:
@@ -207,20 +245,19 @@ if procesar:
                 else:
                     st.markdown(f"➖ `{nombre}` — sin CSV de compras")
 
-    # Resultado
     col1, col2 = st.columns(2)
 
     with col1:
         st.subheader("Ventas")
         if not df_ventas.empty:
             st.metric("Filas consolidadas", len(df_ventas))
-            xlsx_ventas = exportar_excel(df_ventas, "Ventas")
             st.download_button(
                 label="⬇️ Descargar IVA_ventas.xlsx",
                 data=xlsx_ventas,
                 file_name="IVA_ventas.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
+                key="dl_iva_ventas",
             )
             with st.expander("Vista previa"):
                 st.dataframe(df_ventas.head(50), use_container_width=True)
@@ -231,13 +268,13 @@ if procesar:
         st.subheader("Compras")
         if not df_compras.empty:
             st.metric("Filas consolidadas", len(df_compras))
-            xlsx_compras = exportar_excel(df_compras, "Compras")
             st.download_button(
                 label="⬇️ Descargar IVA_compras.xlsx",
                 data=xlsx_compras,
                 file_name="IVA_compras.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
+                key="dl_iva_compras",
             )
             with st.expander("Vista previa"):
                 st.dataframe(df_compras.head(50), use_container_width=True)
