@@ -3,22 +3,27 @@ keepalive.py - Mantiene despierta la app de Streamlit.
 
 Streamlit Community Cloud (free) duerme la app tras 12 h sin trafico real.
 Un GET comun NO alcanza: la pagina dormida igual responde HTTP 200 (una shell
-estatica con <div id="root">), y la app recien arranca cuando el navegador
-ejecuta el JavaScript y abre el WebSocket. Por eso usamos un navegador real
-(Chromium headless): carga la app de verdad y, si esta dormida, clickea el
-boton "Yes, get this app back up!".
+estatica) y la app recien arranca cuando el navegador ejecuta el JavaScript y
+abre el WebSocket. Por eso usamos un navegador real (Chromium headless): carga
+la app de verdad y, si esta dormida, clickea el boton "Yes, get this app back up!".
 
-Lo ejecuta la GitHub Action .github/workflows/keepalive.yml cada pocas horas.
+Como la pantalla de dormido se dibuja por JavaScript (y a veces tarda), este
+script:
+  - reintenta hasta ~45s buscando el boton (no chequea una sola vez),
+  - busca tanto en la pagina como dentro de cualquier iframe,
+  - clickea el boton directo por JS (mas robusto que depender del tipo de elemento),
+  - si NO lo encuentra, imprime un diagnostico (frames + texto visible) para saber por que.
+
+Lo ejecuta la GitHub Action .github/workflows/keepalive.yml.
 La URL se lee de la variable de entorno STREAMLIT_URL (definida en el workflow);
 si no esta, usa la URL por defecto de mas abajo.
 
-Solo termina con error (y avisa por mail) si NO puede ni cargar la pagina.
-Si la app ya estaba despierta, termina OK; si la desperto, termina OK.
+Solo termina con error (exit 1, avisa por mail) si NO puede ni cargar la pagina.
 """
 
 import os
-import re
 import sys
+import time
 
 from playwright.sync_api import sync_playwright
 
@@ -27,20 +32,33 @@ URL = os.environ.get(
     "https://finanzas-personales-app.streamlit.app",
 )
 
-# Texto del boton que muestra Streamlit cuando la app esta dormida:
-# "Yes, get this app back up!". Buscamos el fragmento, sin distinguir mayusculas.
-WAKE_RE = re.compile("get this app back up", re.I)
+# Busca un boton/enlace cuyo texto contenga "get this app back up" (sin distinguir
+# mayusculas) y lo clickea. El texto del boton de Streamlit dormido es
+# "Yes, get this app back up!". Devuelve true si encontro y clickeo.
+JS_CLICK = r"""
+() => {
+  const rx = /get this app back up/i;
+  const candidatos = document.querySelectorAll(
+    'button, a, [role="button"], input[type="button"], input[type="submit"]'
+  );
+  const el = Array.from(candidatos).find(
+    e => rx.test(((e.textContent || e.value || '')).trim())
+  );
+  if (el) { el.click(); return true; }
+  return false;
+}
+"""
 
 
-def buscar_boton_despertar(page):
-    """Devuelve el locator del boton de despertar si esta en la pagina, o None."""
-    boton = page.get_by_role("button", name=WAKE_RE)
-    if boton.count() > 0:
-        return boton
-    boton = page.get_by_text(WAKE_RE)
-    if boton.count() > 0:
-        return boton
-    return None
+def intentar_despertar(page) -> bool:
+    """Intenta clickear el boton de despertar en la pagina y en cada iframe."""
+    for frame in page.frames:
+        try:
+            if frame.evaluate(JS_CLICK):
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def main() -> None:
@@ -50,7 +68,7 @@ def main() -> None:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
 
-        # 1) Cargar la pagina (con margen: la app puede tardar en responder)
+        # 1) Cargar la pagina (con margen)
         try:
             page.goto(URL, wait_until="domcontentloaded", timeout=90000)
         except Exception as e:
@@ -60,26 +78,30 @@ def main() -> None:
 
         print(f"Pagina cargada. Titulo: {page.title()!r}")
 
-        # 2) Darle tiempo a que el JavaScript renderice (la app o la pantalla de
-        #    dormido) y reintentar la busqueda del boton por si aparece tarde.
-        boton = None
-        for _ in range(3):            # ~6s x 3 = hasta 18s, corta apenas lo encuentra
-            page.wait_for_timeout(6000)
-            boton = buscar_boton_despertar(page)
-            if boton is not None:
+        # 2) Reintentar hasta ~45s: la pantalla de dormido puede tardar en renderizar
+        desperto = False
+        deadline = time.time() + 45
+        while time.time() < deadline:
+            page.wait_for_timeout(3000)
+            if intentar_despertar(page):
+                desperto = True
                 break
 
-        # 3) Despertar si estaba dormida; si no, ya estaba despierta
-        if boton is not None:
-            print("La app estaba DORMIDA -> clickeo 'get this app back up'")
-            try:
-                boton.first.click()
-            except Exception as e:
-                print(f"Aviso: no pude clickear ({e}); el browser igual genero trafico")
-            page.wait_for_timeout(60000)   # le doy tiempo a arrancar
+        # 3) Resultado
+        if desperto:
+            print("La app estaba DORMIDA -> clickee 'get this app back up'")
+            page.wait_for_timeout(60000)  # le doy tiempo a arrancar
             print("WAKE: la app quedo arrancando")
         else:
-            print("OK: la app ya estaba despierta")
+            # No se encontro el boton: imprimir diagnostico para entender por que
+            print("No encontre el boton de despertar. Diagnostico:")
+            print(f"  frames ({len(page.frames)}): {[f.url for f in page.frames]}")
+            try:
+                texto = page.inner_text("body")[:400].replace("\n", " ")
+                print(f"  texto visible (primeros 400 chars): {texto!r}")
+            except Exception as e:
+                print(f"  (no pude leer el texto del body: {e})")
+            print("OK: la app parece despierta (o no se detecto la pantalla de dormido)")
 
         browser.close()
 
