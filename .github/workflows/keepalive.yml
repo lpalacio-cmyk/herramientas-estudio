@@ -1,0 +1,34 @@
+name: Wake test (herramientas-estudio)
+
+# PRUEBA DE UNA SOLA VEZ para verificar que keepalive.py despierta una app dormida.
+# A proposito NO tiene 'schedule': solo corre cuando lo disparas a mano.
+# Cuando confirmes que anda, podes borrar este archivo y keepalive.py de este repo.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      STREAMLIT_URL: https://herramientas-estudio.streamlit.app
+    steps:
+      - name: Traer el repo (para leer keepalive.py)
+        uses: actions/checkout@v4
+
+      - name: Instalar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar Playwright + Chromium
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Visitar y despertar la app
+        run: python keepalive.py
