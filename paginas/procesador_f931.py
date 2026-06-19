@@ -1,19 +1,26 @@
 """
-Procesador F931 (ARCA) — versión web
-------------------------------------
-Procesa PDFs del formulario 931 descargados de ARCA, extrae los datos
-clave por OCR, y los muestra en una grilla editable que el usuario puede
-corregir antes de descargar el Excel resumen.
+Procesador F.931 (ARCA) — versión web
+--------------------------------------
+Lee la capa de texto de los PDF del formulario 931 con pdfplumber (sin OCR) y
+arma una grilla consolidada por período, lista para pegar en el papel de
+trabajo o exportar a Excel.
 
-Datos extraídos (cuando es posible):
-- Período (de la URL del pie del PDF — confiable)
-- CUIT, Razón Social, Empleados
-- Suma de Rem. 1 y 9 (best effort por OCR)
-- Sección VIII completa: 351, 301, 352, 302, 312, 028, 360, 270, 935
-- Retenciones aplicadas a S.S. y O.S. (caso constructoras)
+Flujo de uso:
+  1. Se suben los F.931 de una empresa (uno por período; en general 12 meses).
+  2. De cada PDF se extrae, leyendo el texto embebido (no imagen):
+       - Período, secuencia (original / rectificativa), CUIT, Razón Social, Empleados
+       - Suma de Rem. 1 y Suma de Rem. 9
+       - Sección VIII completa (Montos que se ingresan), en forma GENÉRICA:
+         se capturan TODOS los códigos/descripciones que aparezcan, incluidas
+         variantes como el desglose SIPA / No SIPA. No hay lista fija de códigos.
+       - Conciliación de contribuciones (devengado / retención aplicada / a pagar):
+         solo se muestra si algún período tiene retenciones (caso constructoras).
+  3. La grilla es editable en pantalla; se puede copiar/pegar o descargar el Excel.
 
-Si OCR falla en un dato, aparece como None y el usuario lo corrige
-en la grilla en pantalla antes de descargar.
+Notas:
+  - Los F.931 descargados de ARCA son PDF con texto nativo, por lo que la
+    extracción es determinística y exacta. Si un PDF viniera escaneado (sin capa
+    de texto), se informa y se omite (hay que subir el PDF original de ARCA).
 """
 
 import io
@@ -23,277 +30,50 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 
-
-# ============================================================
-#  Lógica de extracción (OCR)
-# ============================================================
-
-def _imports():
-    """Imports diferidos para que el resto de la app funcione si OCR no está disponible."""
-    import pytesseract
-    from pdf2image import convert_from_bytes
-    from PIL import Image
-    return pytesseract, convert_from_bytes, Image
-
-
-def limpiar_numero(s):
-    """Limpia errores OCR comunes en números formato AR."""
-    if not s:
-        return None
-    s = re.sub(r"[^\d.,\-]", "", s.strip())
-    s = s.replace(",.", ".")
-    if not s:
-        return None
-    if re.match(r"^-?\d{1,3}(\.\d{3})*,\d{2}$", s) or re.match(r"^-?\d+,\d{2}$", s):
-        return s
-    if re.match(r"^-?\d{1,3}(,\d{3})*\.\d{2}$", s):
-        return s.replace(",", "X").replace(".", ",").replace("X", ".")
-    return None
-
-
-def _buscar_cuit(textos, img_list):
-    pytesseract, _, _ = _imports()
-    # Buscar en texto OCR
-    for txt in textos:
-        m = re.search(r"(\d{2}-\d{8}-\d)", txt)
-        if m:
-            return m.group(1)
-        m = re.search(r"(\d{2}\s+\d{8}\s+\d)", txt)
-        if m:
-            return m.group(1).replace(" ", "-")
-    # Recortar zona del CUIT (top-right) y OCR específico
-    for img in img_list:
-        ancho, alto = img.size
-        rec = img.crop((int(ancho * 0.55), 0, int(ancho * 0.99), int(alto * 0.06)))
-        txt = pytesseract.image_to_string(rec, lang='eng')
-        m = re.search(r"(\d{2}-\d{8}-\d)", txt)
-        if m:
-            return m.group(1)
-    return None
-
-
-def _buscar_empleados(texto):
-    m = re.search(r"CUILES con ART\s+(\d+)", texto)
-    if m:
-        return int(m.group(1))
-    idx = texto.find("CUILES con ART")
-    if idx > 0:
-        siguiente = texto[idx:idx + 500]
-        m = re.search(r"\n(\d{1,4})\s+(\d{1,3}(?:\.\d{3})*,\d{2})", siguiente)
-        if m:
-            return int(m.group(1))
-        m = re.search(r"\n(\d{1,4})\s*\n", siguiente)
-        if m:
-            return int(m.group(1))
-    return None
-
-
-def _extraer_codigos_viii(texto):
-    """
-    Extrae los 9 códigos del bloque VIII manejando dos layouts:
-    A) Dos columnas: una línea contiene 'cod1 - desc1 monto1 cod2 - desc2 monto2'
-    B) Una columna con valores en líneas separadas (layout viejo)
-    """
-    inicio = texto.find("MONTOS QUE SE INGRESAN")
-    if inicio < 0:
-        return {}
-    bloque = texto[inicio:inicio + 2500]
-
-    codigos = ["351", "301", "352", "302", "312", "028", "360", "270", "935"]
-    resultado = {}
-
-    # Estrategia 1: capturar TODAS las parejas (código, monto) por línea
-    # Esto resuelve correctamente el layout de dos columnas, donde una línea
-    # puede tener dos pares (cod, monto).
-    patron_par = re.compile(
-        r"(\d{3})\s*[-)]\s+[^\d\n]+?(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2})"
-    )
-    for linea in bloque.split("\n"):
-        for cod, monto in patron_par.findall(linea):
-            if cod in codigos and cod not in resultado:
-                resultado[cod] = limpiar_numero(monto)
-
-    # Estrategia 2 (fallback): si quedan códigos sin valor (layout sin monto inline),
-    # buscar montos en líneas siguientes en orden de aparición de los códigos.
-    pendientes_global = [c for c in codigos if c not in resultado]
-    if pendientes_global:
-        lineas = bloque.split("\n")
-        for i, linea in enumerate(lineas):
-            m_cod = re.match(r"^\s*(\d{3})\s*[-)]", linea)
-            if not m_cod:
-                continue
-            cod = m_cod.group(1)
-            if cod not in codigos or cod in resultado:
-                continue
-            if re.search(r"\d{1,3}(?:\.\d{3})*,\d{2}", linea):
-                continue  # ya tiene un valor (capturado por estrategia 1)
-
-            codigos_pendientes = [cod]
-            for j in range(i + 1, min(i + 8, len(lineas))):
-                l = lineas[j]
-                otro = re.match(r"^\s*(\d{3})\s*[-)]", l)
-                if otro and otro.group(1) in codigos and otro.group(1) not in resultado:
-                    if not re.search(r"\d{1,3}(?:\.\d{3})*,\d{2}", l):
-                        codigos_pendientes.append(otro.group(1))
-                        continue
-                montos = re.findall(r"\d{1,3}(?:\.\d{3})*,\d{2}", l)
-                if montos and codigos_pendientes:
-                    for monto in montos:
-                        if codigos_pendientes:
-                            c = codigos_pendientes.pop(0)
-                            if c not in resultado:
-                                resultado[c] = limpiar_numero(monto)
-                    if not codigos_pendientes:
-                        break
-
-    return resultado
-
-
-def _extraer_sumas_rem(img):
-    """OCR fila por fila del cuadro de Sumas de Rem."""
-    pytesseract, _, Image = _imports()
-    ancho, alto = img.size
-    x1 = int(ancho * 0.83)
-    x2 = int(ancho * 0.99)
-    y_inicio = int(alto * 0.075)
-    y_fin = int(alto * 0.218)
-    alto_fila = (y_fin - y_inicio) / 10
-
-    sumas = {}
-    for i in range(10):
-        n = i + 1
-        y_top = max(0, int(y_inicio + i * alto_fila) - 3)
-        y_bot = min(alto, int(y_inicio + (i + 1) * alto_fila) + 3)
-        fila = img.crop((x1, y_top, x2, y_bot))
-        gris = fila.convert("L")
-        escalado = gris.resize((gris.width * 3, gris.height * 3), Image.LANCZOS)
-        txt = pytesseract.image_to_string(escalado, lang='eng', config='--psm 7').strip()
-
-        m = re.search(r"\d{1,3}(?:[.,]\d{3})+[.,]\d{2}", txt)
-        if m:
-            sumas[n] = limpiar_numero(m.group(0))
-        elif re.search(r"\b0[,.]00\b", txt) or txt.strip() in ("0", "0)", "0]", "0|"):
-            sumas[n] = "0,00"
-        else:
-            sumas[n] = None
-    return sumas
-
-
-def extraer_datos_f931(pdf_bytes: bytes) -> dict:
-    """Extrae todos los datos de un PDF F931. Devuelve dict con valores o None si no detectó."""
-    pytesseract, convert_from_bytes, _ = _imports()
-
-    resultado = {
-        "periodo": None, "cuit": None, "razon_social": None,
-        "empleados": None, "rem_1": None, "rem_9": None,
-        "351": None, "301": None, "352": None, "302": None,
-        "312": None, "028": None, "360": None, "270": None, "935": None,
-        "ret_ss": "0,00", "ret_os": "0,00",
-        "errores": []
-    }
-
-    try:
-        img300 = convert_from_bytes(pdf_bytes, dpi=300)[0]
-        img400 = convert_from_bytes(pdf_bytes, dpi=400)[0]
-    except Exception as e:
-        resultado["errores"].append(f"PDF inválido: {e}")
-        return resultado
-
-    texto300 = pytesseract.image_to_string(img300, lang='eng')
-    texto400 = pytesseract.image_to_string(img400, lang='eng')
-
-    # Período (URL del pie)
-    for txt in (texto300, texto400):
-        m = re.search(r"Periodo=(\d{4})(\d{2})", txt)
-        if m:
-            resultado["periodo"] = f"{m.group(2)}/{m.group(1)}"
-            break
-    if not resultado["periodo"]:
-        resultado["errores"].append("Período no detectado")
-
-    # CUIT
-    cuit = _buscar_cuit([texto300, texto400], [img300, img400])
-    if cuit:
-        resultado["cuit"] = cuit
-
-    # Razón Social
-    for txt in (texto300, texto400):
-        m = re.search(
-            r"Raz[oó]n\s+Social:?[\s\S]{1,80}\n\n([A-ZÑ][A-ZÑ\.\s&\d]+?(?:S\.?R\.?L\.?|S\.?A\.?S?|SA|SRL|SAS))",
-            txt
-        )
-        if m:
-            resultado["razon_social"] = re.sub(r"\s+", " ", m.group(1)).strip()
-            break
-
-    # Empleados
-    for txt in (texto300, texto400):
-        e = _buscar_empleados(txt)
-        if e:
-            resultado["empleados"] = e
-            break
-
-    # Sumas de Rem
-    try:
-        sumas = _extraer_sumas_rem(img400)
-        resultado["rem_1"] = sumas.get(1)
-        resultado["rem_9"] = sumas.get(9)
-    except Exception as e:
-        resultado["errores"].append(f"Sumas Rem: {e}")
-
-    # Códigos VIII (combinar textos para mejor cobertura)
-    cods = _extraer_codigos_viii(texto300)
-    cods400 = _extraer_codigos_viii(texto400)
-    for k, v in cods400.items():
-        if cods.get(k) is None:
-            cods[k] = v
-    for cod in ["351", "301", "352", "302", "312", "028", "360", "270", "935"]:
-        resultado[cod] = cods.get(cod)
-
-    # Retenciones
-    for txt in (texto300, texto400):
-        if resultado["ret_ss"] == "0,00":
-            m = re.search(r"Retenciones aplicadas a Seguridad Social\s+(\d{1,3}(?:\.\d{3})*,\d{2}|0[,.]00)", txt)
-            if m:
-                resultado["ret_ss"] = limpiar_numero(m.group(1)) or "0,00"
-        if resultado["ret_os"] == "0,00":
-            m = re.search(r"Retenciones aplicadas a Obra Social\s+(\d{1,3}(?:\.\d{3})*,\d{2}|0[,.]00)", txt)
-            if m:
-                resultado["ret_os"] = limpiar_numero(m.group(1)) or "0,00"
-
-    return resultado
+try:
+    import pdfplumber
+except ImportError:
+    pdfplumber = None
 
 
 # ============================================================
-#  Helpers para la grilla
+#  Constantes
 # ============================================================
 
-CONCEPTOS_GRILLA = [
-    ("Empleados", "empleados", "entero"),
-    ("Suma de Rem. 1", "rem_1", "monto"),
-    ("Suma de Rem. 9", "rem_9", "monto"),
-    ("351 - Contribuciones SS", "351", "monto"),
-    ("301 - Aportes SS", "301", "monto"),
-    ("352 - Contribuciones OS", "352", "monto"),
-    ("302 - Aportes OS", "302", "monto"),
-    ("312 - L.R.T.", "312", "monto"),
-    ("028 - Seg. Colectivo Vida", "028", "monto"),
-    ("360 - Contribuciones RENATRE", "360", "monto"),
-    ("270 - Vales Alimentarios", "270", "monto"),
-    ("935 - Seg. Sepelio UATRE", "935", "monto"),
-    ("Retenciones aplicadas a SS", "ret_ss", "monto"),
-    ("Retenciones aplicadas a OS", "ret_os", "monto"),
+# Monto formato AR: 1.234.567,89  |  0,00  |  705,24  (con signo opcional)
+MONTO = r"-?\d{1,3}(?:\.\d{3})*,\d{2}"
+
+# Orden y etiqueta de los conceptos conocidos de la Sección VIII.
+# El orden replica el del papel de trabajo (contribución y aporte, S.S. y O.S.).
+# clave = (codigo, descripción EXACTA de ARCA) -> etiqueta a mostrar
+ORDEN_VIII = [
+    ("351", "Contribuciones de Seguridad Social",    "351 - Contribuciones S.S."),
+    ("351", "Contribuciones S.S. SIPA",              "351 - Contrib. S.S. SIPA"),
+    ("351", "Contribuciones S.S. No SIPA",           "351 - Contrib. S.S. No SIPA"),
+    ("301", "Aportes de Seguridad Social",           "301 - Aportes S.S."),
+    ("352", "Contribuciones de Obra Social",         "352 - Contribuciones O.S."),
+    ("302", "Aportes de Obra Social",                "302 - Aportes O.S."),
+    ("312", "L.R.T.",                                "312 - L.R.T."),
+    ("028", "Seguro Colectivo de Vida Obligatorio",  "028 - Seg. Colectivo Vida"),
+    ("360", "Contribuciones RENATRE",                "360 - Contrib. RENATRE"),
+    ("270", "Vales Alimentarios/Cajas de alimentos", "270 - Vales Alimentarios"),
+    ("935", "Seg. Sepelio UATRE",                    "935 - Seg. Sepelio UATRE"),
 ]
+ETIQUETA_VIII = {(c, d): e for c, d, e in ORDEN_VIII}
 
-CODIGOS_TOTAL_VIII = ["351", "301", "352", "302", "312", "028", "360", "270", "935"]
+CONCEPTO_COL = "Concepto"
 
 
-def parsear_monto_ar(s):
-    """Convierte '5.552.957,18' a float. Devuelve None si no se puede."""
-    if s is None or s == "" or s == "REVISAR":
+# ============================================================
+#  Helpers numéricos
+# ============================================================
+
+def parsear_monto(s):
+    """'5.552.957,18' -> 5552957.18 ; None/''/'—' -> None."""
+    if s is None:
         return None
     s = str(s).strip()
-    if not s:
+    if s in ("", "—", "REVISAR"):
         return None
     try:
         return float(s.replace(".", "").replace(",", "."))
@@ -301,113 +81,327 @@ def parsear_monto_ar(s):
         return None
 
 
-def construir_grilla(resultados_por_pdf):
+def fmt_monto(v):
+    """5552957.18 -> '5.552.957,18' ; None -> ''."""
+    if v is None:
+        return ""
+    return f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+# ============================================================
+#  Extracción (capa de texto, sin OCR)
+# ============================================================
+
+def _texto_pdf(pdf_bytes: bytes) -> str:
+    """Texto concatenado de TODAS las páginas (la Sección VIII a veces sigue en la pág. 2)."""
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        return "\n".join((p.extract_text() or "") for p in pdf.pages)
+
+
+def extraer_datos_f931(pdf_bytes: bytes) -> dict:
+    """Extrae todos los datos de un PDF F.931. Los faltantes quedan en None."""
+    r = {
+        "periodo": None, "secuencia": None, "cuit": None, "razon_social": None,
+        "empleados": None, "rem_1": None, "rem_9": None,
+        "viii": [],  # lista de (codigo, descripcion, monto)
+        "dev_ss": None, "ret_ss": None, "pagar_ss": None,
+        "dev_os": None, "ret_os": None, "pagar_os": None,
+        "es_constructora": False,
+        "errores": [],
+    }
+
+    if pdfplumber is None:
+        r["errores"].append("Falta la librería pdfplumber en el entorno.")
+        return r
+
+    try:
+        t = _texto_pdf(pdf_bytes)
+    except Exception as e:
+        r["errores"].append(f"No se pudo abrir el PDF: {e}")
+        return r
+
+    if not t.strip():
+        r["errores"].append(
+            "El PDF no tiene capa de texto (parece escaneado o una imagen). "
+            "Subí el PDF original descargado de ARCA."
+        )
+        return r
+
+    # Período (ej.: '05/2026 Servicios Eventuales')
+    m = re.search(r"(\d{2}/\d{4})\s+Servicios Eventuales", t)
+    if m:
+        r["periodo"] = m.group(1)
+    else:
+        r["errores"].append("Período no detectado")
+
+    # Secuencia: 0 = original, 1/9 = rectificativa
+    m = re.search(r"Rect\.\s*\(1/9\):\s*(\d)", t)
+    if m:
+        r["secuencia"] = m.group(1)
+
+    # CUIT
+    m = re.search(r"C\.U\.I\.T\.\s*(\d{2}-\d{8}-\d)", t)
+    if m:
+        r["cuit"] = m.group(1)
+
+    # Razón Social: línea siguiente al rótulo; termina en el Nro. Verificador (6 dígitos)
+    lineas = t.split("\n")
+    for i, l in enumerate(lineas):
+        if "Apellido y Nombre o Razón Social" in l and i + 1 < len(lineas):
+            sig = lineas[i + 1]
+            mm = re.match(r"^(.+?)\s+(\d{6})\s+Suma de Rem", sig) or re.match(r"^(.+?)\s+(\d{6})\b", sig)
+            r["razon_social"] = mm.group(1).strip() if mm else sig.strip()
+            break
+
+    # Empleados en nómina
+    m = re.search(r"Empleados en nómina:\s*(\d+)", t)
+    if m:
+        r["empleados"] = int(m.group(1))
+
+    # Suma de Rem. 1 y 9
+    for n in (1, 9):
+        m = re.search(rf"Suma de Rem\.\s*{n}:\s*({MONTO})", t)
+        if m:
+            r[f"rem_{n}"] = parsear_monto(m.group(1))
+
+    # Conciliación contribuciones (secciones I y II, dos columnas por línea)
+    m = re.search(rf"Subtotal contribuciones S\.S\.\s*({MONTO})\s+Subtotal contribuciones O\.S\.\s*({MONTO})", t)
+    if m:
+        r["dev_ss"], r["dev_os"] = parsear_monto(m.group(1)), parsear_monto(m.group(2))
+    m = re.search(rf"Retenciones S\.S\.\s*({MONTO})\s+Retenciones O\.S\.\s*({MONTO})", t)
+    if m:
+        r["ret_ss"], r["ret_os"] = parsear_monto(m.group(1)), parsear_monto(m.group(2))
+    m = re.search(rf"Contribuciones S\.S\. a pagar\s*({MONTO})\s+Contribuciones O\.S\. a pagar\s*({MONTO})", t)
+    if m:
+        r["pagar_ss"], r["pagar_os"] = parsear_monto(m.group(1)), parsear_monto(m.group(2))
+
+    r["es_constructora"] = bool((r["ret_ss"] or 0) > 0 or (r["ret_os"] or 0) > 0)
+
+    # Sección VIII — GENÉRICA: capturar todas las parejas (código - descripción  monto).
+    # Cada línea trae dos pares (dos columnas); finditer los separa sin problema.
+    idx = t.find("VIII - MONTOS QUE SE INGRESAN")
+    if idx >= 0:
+        bloque = t[idx:]
+        fin = bloque.find("Forma de Pago")
+        if fin > 0:
+            bloque = bloque[:fin]
+        patron = re.compile(rf"(\d{{3}})\s*-\s*(.+?)\s+({MONTO})")
+        vistos = set()
+        for mm in patron.finditer(bloque):
+            cod, desc, monto = mm.group(1), mm.group(2).strip(), parsear_monto(mm.group(3))
+            clave = (cod, desc)
+            if clave in vistos:
+                continue
+            vistos.add(clave)
+            r["viii"].append((cod, desc, monto))
+    else:
+        r["errores"].append("No se encontró la Sección VIII")
+
+    return r
+
+
+# ============================================================
+#  Construcción del reporte (estructura por secciones)
+# ============================================================
+
+def _orden_clave_viii(clave):
+    """Orden canónico: conceptos conocidos primero (en el orden del papel de
+    trabajo), luego los desconocidos ordenados por código."""
+    cod, desc = clave
+    for i, (c, d, _) in enumerate(ORDEN_VIII):
+        if c == cod and d == desc:
+            return (0, i)
+    return (1, cod, desc)
+
+
+def _etiqueta_viii(clave):
+    return ETIQUETA_VIII.get(clave, f"{clave[0]} - {clave[1]}")
+
+
+def construir_reporte(resultados):
     """
-    Construye DataFrame con conceptos en filas y meses en columnas.
-    Ordena los meses cronológicamente. Calcula el Total VIII.
+    Devuelve (secciones, columnas, hay_constructora).
+      secciones = lista de (titulo, [(etiqueta, tipo, {periodo: valor_str})])
+        tipo ∈ {'dato', 'viii', 'total', 'conc'}
+      columnas  = períodos ordenados cronológicamente
     """
-    # Filtrar PDFs que tienen período (sin período no se puede ubicar la columna)
-    validos = [r for r in resultados_por_pdf if r.get("periodo")]
-    # Ordenar por período (MM/YYYY → ordenar por año, luego mes)
-    def clave(r):
+    validos = [r for r in resultados if r.get("periodo")]
+
+    # Dedup por período: si se repite, queda el último subido (la última rectificativa)
+    by_periodo = {}
+    for r in validos:
+        by_periodo[r["periodo"]] = r
+    validos = list(by_periodo.values())
+
+    def clave_periodo(r):
         mm, yy = r["periodo"].split("/")
         return (int(yy), int(mm))
-    validos.sort(key=clave)
+    validos.sort(key=clave_periodo)
 
     columnas = [r["periodo"] for r in validos]
-    filas = []
+    hay_constructora = any(r.get("es_constructora") for r in validos)
 
-    # Conceptos directos
-    for etiqueta, campo, _ in CONCEPTOS_GRILLA:
-        fila = {"Concepto": etiqueta}
+    # Mapa período -> {(cod, desc): monto}
+    viii_por_periodo = {r["periodo"]: {(c, d): m for c, d, m in r["viii"]} for r in validos}
+
+    # Unión de conceptos VIII presentes en cualquier período, en orden canónico
+    claves_viii = set()
+    for r in validos:
+        for c, d, _ in r["viii"]:
+            claves_viii.add((c, d))
+    claves_viii = sorted(claves_viii, key=_orden_clave_viii)
+
+    secciones = []
+
+    # --- Bloque 1: Datos ---
+    datos = []
+    for etiq, campo in [("Empleados", "empleados"), ("Suma de Rem. 1", "rem_1"), ("Suma de Rem. 9", "rem_9")]:
+        vals = {}
         for r in validos:
             v = r.get(campo)
-            fila[r["periodo"]] = "REVISAR" if v is None else str(v)
-        filas.append(fila)
-
-    # Total VIII calculado (al final)
-    fila_total = {"Concepto": "TOTAL VIII (suma)"}
-    for r in validos:
-        suma = 0.0
-        algun_revisar = False
-        for cod in CODIGOS_TOTAL_VIII:
-            v = parsear_monto_ar(r.get(cod))
-            if v is None:
-                algun_revisar = True
+            if campo == "empleados":
+                vals[r["periodo"]] = "" if v is None else str(v)
             else:
-                suma += v
-        if algun_revisar:
-            fila_total[r["periodo"]] = "REVISAR"
-        else:
-            fila_total[r["periodo"]] = f"{suma:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-    filas.append(fila_total)
+                vals[r["periodo"]] = fmt_monto(v)
+        datos.append((etiq, "dato", vals))
+    secciones.append(("DATOS", datos))
 
-    df = pd.DataFrame(filas)
-    return df, columnas
+    # --- Bloque 2: Sección VIII + total ---
+    viii = []
+    for clave in claves_viii:
+        vals = {}
+        for r in validos:
+            m = viii_por_periodo[r["periodo"]].get(clave)
+            vals[r["periodo"]] = fmt_monto(m) if m is not None else ""
+        viii.append((_etiqueta_viii(clave), "viii", vals))
+    # Total VIII = suma de todo lo que se ingresa
+    vals_total = {}
+    for r in validos:
+        suma = sum((m or 0) for _, _, m in r["viii"])
+        vals_total[r["periodo"]] = fmt_monto(suma)
+    viii.append(("TOTAL VIII", "total", vals_total))
+    secciones.append(("SECCIÓN VIII — MONTOS QUE SE INGRESAN", viii))
+
+    # --- Bloque 3: Conciliación (solo constructoras) ---
+    if hay_constructora:
+        conc = []
+        for etiq, campo in [
+            ("Contrib. S.S. devengadas", "dev_ss"),
+            ("Retención aplic. S.S.", "ret_ss"),
+            ("Contrib. S.S. a pagar", "pagar_ss"),
+            ("Contrib. O.S. devengadas", "dev_os"),
+            ("Retención aplic. O.S.", "ret_os"),
+            ("Contrib. O.S. a pagar", "pagar_os"),
+        ]:
+            vals = {r["periodo"]: fmt_monto(r.get(campo)) for r in validos}
+            conc.append((etiq, "conc", vals))
+        secciones.append(("CONCILIACIÓN CONTRIBUCIONES (constructoras)", conc))
+
+    return secciones, columnas, hay_constructora
 
 
-def grilla_a_excel(df: pd.DataFrame, info_cliente: dict) -> bytes:
-    """Genera Excel con la grilla y un encabezado con datos del cliente."""
+def reporte_a_df(secciones, columnas):
+    """Aplana las secciones a un DataFrame editable (Concepto + columnas de período)
+    y devuelve la lista de tipos por fila (alineada al DataFrame)."""
+    filas, tipos = [], []
+    for _titulo, items in secciones:
+        for etiqueta, tipo, vals in items:
+            fila = {CONCEPTO_COL: etiqueta}
+            for col in columnas:
+                fila[col] = vals.get(col, "")
+            filas.append(fila)
+            tipos.append(tipo)
+    df = pd.DataFrame(filas, columns=[CONCEPTO_COL] + columnas)
+    return df, tipos
+
+
+# ============================================================
+#  Exportación a Excel
+# ============================================================
+
+def reporte_a_excel(secciones, columnas, info_cliente) -> bytes:
     import openpyxl
     from openpyxl.styles import Font, PatternFill, Alignment
     from openpyxl.utils import get_column_letter
 
+    NAVY = "102250"
+    TOTAL_FILL = "D9E1F2"
+
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = "F931 Resumen"
+    ws.title = "F931"
 
-    font_titulo = Font(bold=True, size=12)
-    font_hdr = Font(bold=True, size=10, color="FFFFFF")
-    fill_hdr = PatternFill("solid", start_color="1F4E79", end_color="1F4E79")
-    fill_total = PatternFill("solid", start_color="D9E1F2", end_color="D9E1F2")
-    align_c = Alignment(horizontal="center", vertical="center")
+    f_titulo = Font(bold=True, size=13, color=NAVY)
+    f_meta = Font(size=10, color="404040")
+    f_seccion = Font(bold=True, size=10, color="FFFFFF")
+    fill_seccion = PatternFill("solid", start_color=NAVY, end_color=NAVY)
+    f_hdr = Font(bold=True, size=10, color="FFFFFF")
+    fill_hdr = PatternFill("solid", start_color=NAVY, end_color=NAVY)
+    f_total = Font(bold=True, size=10)
+    fill_total = PatternFill("solid", start_color=TOTAL_FILL, end_color=TOTAL_FILL)
+    center = Alignment(horizontal="center", vertical="center")
+    left = Alignment(horizontal="left", vertical="center")
+
+    ncols = 1 + len(columnas)
 
     # Encabezado
-    ws.cell(row=1, column=1, value="Resumen F.931").font = font_titulo
-    ws.cell(row=2, column=1, value=f"Cliente: {info_cliente.get('razon_social', '—')}")
-    ws.cell(row=3, column=1, value=f"CUIT: {info_cliente.get('cuit', '—')}")
-    ws.cell(row=4, column=1, value=f"Generado: {datetime.now().strftime('%d/%m/%Y %H:%M')}")
+    ws.cell(row=1, column=1, value="Resumen F.931").font = f_titulo
+    ws.cell(row=2, column=1, value=f"Cliente: {info_cliente.get('razon_social') or '—'}").font = f_meta
+    ws.cell(row=3, column=1, value=f"CUIT: {info_cliente.get('cuit') or '—'}").font = f_meta
+    ws.cell(row=4, column=1, value=f"Generado: {datetime.now().strftime('%d/%m/%Y %H:%M')}").font = f_meta
 
-    # Fila de encabezados de la tabla (fila 6)
-    fila_hdr = 6
-    for j, col in enumerate(df.columns, start=1):
-        c = ws.cell(row=fila_hdr, column=j, value=col)
-        c.font = font_hdr
-        c.fill = fill_hdr
-        c.alignment = align_c
+    # Fila de encabezados (períodos)
+    fila = 6
+    c = ws.cell(row=fila, column=1, value="Concepto")
+    c.font = f_hdr; c.fill = fill_hdr; c.alignment = left
+    for j, col in enumerate(columnas, start=2):
+        c = ws.cell(row=fila, column=j, value=col)
+        c.font = f_hdr; c.fill = fill_hdr; c.alignment = center
+    fila += 1
 
-    # Datos
-    for i, row in df.iterrows():
-        fila_excel = fila_hdr + 1 + i
-        es_total = (row["Concepto"] == "TOTAL VIII (suma)")
-        for j, col in enumerate(df.columns, start=1):
-            v = row[col]
-            cell = ws.cell(row=fila_excel, column=j)
-            if j == 1:
-                # Columna de concepto
-                cell.value = v
-                if es_total:
-                    cell.font = Font(bold=True)
-            else:
-                # Columnas de meses
-                if v == "REVISAR" or v is None or v == "":
-                    cell.value = v if v else None
-                else:
-                    # Intentar convertir a número
+    # Secciones
+    for titulo, items in secciones:
+        ws.merge_cells(start_row=fila, start_column=1, end_row=fila, end_column=ncols)
+        c = ws.cell(row=fila, column=1, value=titulo)
+        c.font = f_seccion; c.fill = fill_seccion; c.alignment = left
+        fila += 1
+
+        for etiqueta, tipo, vals in items:
+            es_total = (tipo == "total")
+            c0 = ws.cell(row=fila, column=1, value=etiqueta)
+            c0.alignment = left
+            if es_total:
+                c0.font = f_total
+            for j, col in enumerate(columnas, start=2):
+                v = vals.get(col, "")
+                cell = ws.cell(row=fila, column=j)
+                if v == "" or v is None:
+                    cell.value = None
+                elif etiqueta == "Empleados":
                     try:
-                        n = float(str(v).replace(".", "").replace(",", "."))
+                        cell.value = int(v)
+                        cell.number_format = "#,##0"
+                    except ValueError:
+                        cell.value = v
+                else:
+                    n = parsear_monto(v)
+                    if n is None:
+                        cell.value = v
+                    else:
                         cell.value = n
                         cell.number_format = "#,##0.00"
-                    except (ValueError, AttributeError):
-                        cell.value = v
+                cell.alignment = center
+                if es_total:
+                    cell.font = f_total
             if es_total:
-                cell.fill = fill_total
+                for j in range(1, ncols + 1):
+                    ws.cell(row=fila, column=j).fill = fill_total
+            fila += 1
 
-    # Anchos
-    ws.column_dimensions["A"].width = 32
-    for j in range(2, len(df.columns) + 1):
+    # Anchos y panes
+    ws.column_dimensions["A"].width = 34
+    for j in range(2, ncols + 1):
         ws.column_dimensions[get_column_letter(j)].width = 16
-
     ws.freeze_panes = "B7"
 
     buffer = io.BytesIO()
@@ -420,94 +414,88 @@ def grilla_a_excel(df: pd.DataFrame, info_cliente: dict) -> bytes:
 #  Interfaz
 # ============================================================
 
-st.title("📄 Procesador F.931")
-st.markdown(
-    "Subí los PDFs del formulario 931 descargados de ARCA (uno por mes) y "
-    "obtené un resumen consolidado con todos los datos clave organizados "
-    "por período. Podés corregir valores en pantalla antes de descargar."
-)
-
-with st.expander("¿Cómo lo uso?"):
+def main():
+    st.title("📄 Procesador F.931")
     st.markdown(
-        """
-        1. Descargá de ARCA los F.931 de los meses que necesités. Pueden tener
-           cualquier nombre (`01-25.pdf`, `enero.pdf`, etc.) — el período se
-           detecta del propio PDF.
-        2. Subí todos los PDFs juntos abajo.
-        3. Apretá **Procesar**. Tarda ~5-10 segundos por PDF (es OCR).
-        4. Revisá la grilla. Las celdas con `REVISAR` son las que el OCR no
-           pudo leer con seguridad — completalas vos manualmente.
-        5. Cuando esté todo bien, podés:
-           - **Copiar y pegar la grilla** en tu papel de trabajo, o
-           - **Descargar el Excel** consolidado.
-
-        💡 **Limitación honesta**: las "Suma de Rem. 1" y "Suma de Rem. 9" 
-        están en un cuadro chico arriba a la derecha del PDF que el OCR 
-        a veces lee mal. Si aparece `REVISAR`, completalos manualmente. 
-        Para el resto, el OCR es muy confiable.
-        """
+        "Subí los PDF del formulario 931 descargados de ARCA (uno por período) y "
+        "obtené un resumen consolidado con todos los datos clave organizados por "
+        "mes. Los valores se leen directamente del PDF; podés corregirlos en "
+        "pantalla antes de descargar."
     )
 
-archivos = st.file_uploader(
-    "PDFs del F.931",
-    type=["pdf"],
-    accept_multiple_files=True,
-    help="Podés subir hasta 12 PDFs juntos (uno por mes).",
-)
+    with st.expander("¿Cómo lo uso?"):
+        st.markdown(
+            """
+            1. Descargá de ARCA los F.931 de los meses que necesités (en general 12).
+               Pueden tener cualquier nombre — el período se detecta del propio PDF.
+               Si hay rectificativas, subí siempre la última de cada período.
+            2. Subí todos los PDF juntos abajo y apretá **Procesar**.
+            3. Revisá la grilla. Las celdas vacías son conceptos que ese F.931 no
+               trae; si algún dato faltara, lo completás a mano.
+            4. Copiá y pegá la grilla en tu papel de trabajo (`Ctrl+C` / `Ctrl+V`),
+               o descargá el Excel consolidado.
 
-if archivos:
-    st.caption(f"📑 {len(archivos)} archivo(s) cargado(s).")
+            **Qué extrae:** Empleados, Suma de Rem. 1 y 9, y toda la Sección VIII
+            (Montos que se ingresan) con cada código que aparezca, incluido el
+            desglose SIPA / No SIPA. Para constructoras (cuando hay retenciones)
+            agrega un bloque de conciliación: contribuciones devengadas, retención
+            aplicada y neto a pagar, para S.S. y O.S.
+            """
+        )
 
-# Estado en sesión: guardamos los resultados para que la grilla sea editable
-if "f931_resultados" not in st.session_state:
-    st.session_state.f931_resultados = None
+    archivos = st.file_uploader(
+        "PDF del F.931",
+        type=["pdf"],
+        accept_multiple_files=True,
+        help="Podés subir varios PDF juntos (uno por período).",
+    )
 
-if st.button("Procesar PDFs", type="primary", disabled=not archivos):
-    resultados = []
-    progreso = st.progress(0, text="Procesando...")
-    errores_globales = []
+    if archivos:
+        st.caption(f"📑 {len(archivos)} archivo(s) cargado(s).")
 
-    for i, archivo in enumerate(archivos):
-        progreso.progress((i + 1) / len(archivos), text=f"OCR de {archivo.name}...")
-        try:
-            datos = extraer_datos_f931(archivo.getvalue())
-            datos["_archivo"] = archivo.name
-            resultados.append(datos)
-            if datos["errores"]:
-                errores_globales.append((archivo.name, datos["errores"]))
-        except Exception as e:
-            errores_globales.append((archivo.name, [f"Error fatal: {e}"]))
+    if "f931_resultados" not in st.session_state:
+        st.session_state.f931_resultados = None
 
-    progreso.empty()
-    st.session_state.f931_resultados = resultados
+    if st.button("Procesar PDF", type="primary", disabled=not archivos):
+        resultados = []
+        avisos = []
+        progreso = st.progress(0, text="Procesando...")
+        for i, archivo in enumerate(archivos):
+            progreso.progress((i + 1) / len(archivos), text=f"Leyendo {archivo.name}...")
+            try:
+                datos = extraer_datos_f931(archivo.getvalue())
+                datos["_archivo"] = archivo.name
+                resultados.append(datos)
+                if datos["errores"]:
+                    avisos.append((archivo.name, datos["errores"]))
+            except Exception as e:
+                avisos.append((archivo.name, [f"Error inesperado: {e}"]))
+        progreso.empty()
+        st.session_state.f931_resultados = resultados
 
-    if errores_globales:
-        with st.expander("⚠️ Avisos del procesamiento", expanded=False):
-            for nombre, errs in errores_globales:
-                st.markdown(f"**{nombre}**: {', '.join(errs)}")
+        if avisos:
+            with st.expander("⚠️ Avisos del procesamiento", expanded=True):
+                for nombre, errs in avisos:
+                    st.markdown(f"**{nombre}**: {', '.join(errs)}")
 
-# ============================================================
-#  Mostrar grilla editable
-# ============================================================
+    # ---------- Grilla ----------
+    if not st.session_state.f931_resultados:
+        return
 
-if st.session_state.f931_resultados:
     resultados = st.session_state.f931_resultados
     validos = [r for r in resultados if r.get("periodo")]
     invalidos = [r for r in resultados if not r.get("periodo")]
 
     if invalidos:
-        with st.warning(""):
-            pass
         st.warning(
             f"⚠️ {len(invalidos)} archivo(s) sin período detectable, no se incluyeron: "
-            + ", ".join(r["_archivo"] for r in invalidos)
+            + ", ".join(r.get("_archivo", "?") for r in invalidos)
         )
 
     if not validos:
-        st.error("Ningún PDF se pudo procesar. Verificá que sean F.931 válidos.")
-        st.stop()
+        st.error("Ningún PDF se pudo procesar. Verificá que sean F.931 válidos de ARCA.")
+        return
 
-    # Datos de cliente (tomar del primer PDF que los tenga)
     razon = next((r["razon_social"] for r in validos if r.get("razon_social")), "—")
     cuit_detectado = next((r["cuit"] for r in validos if r.get("cuit")), None)
 
@@ -518,45 +506,32 @@ if st.session_state.f931_resultados:
         st.text_input("Razón Social", value=razon, disabled=True)
     with col_b:
         cuit_input = st.text_input(
-            "CUIT",
-            value=cuit_detectado or "",
-            placeholder="30-XXXXXXXX-X",
+            "CUIT", value=cuit_detectado or "", placeholder="30-XXXXXXXX-X",
             help="Si quedó vacío, completalo manualmente.",
         )
 
-    # Construir grilla
-    df_grilla, columnas_meses = construir_grilla(validos)
+    secciones, columnas, hay_constructora = construir_reporte(validos)
+    df_grilla, tipos = reporte_a_df(secciones, columnas)
 
     st.divider()
-    st.subheader("Datos extraídos por mes")
+    st.subheader("Datos por período")
 
-    # Mostrar resumen de cobertura
-    col1, col2, col3 = st.columns(3)
+    col1, col2 = st.columns(2)
     with col1:
-        st.metric("PDFs procesados", len(validos))
+        st.metric("Períodos procesados", len(columnas))
     with col2:
-        # Contar celdas con REVISAR
-        a_revisar = (df_grilla.iloc[:, 1:] == "REVISAR").sum().sum()
-        st.metric("Celdas a revisar", int(a_revisar))
-    with col3:
-        total_celdas = (df_grilla.shape[0] - 1) * (df_grilla.shape[1] - 1)
-        cobertura = (1 - a_revisar / total_celdas) * 100 if total_celdas else 0
-        st.metric("Cobertura OCR", f"{cobertura:.0f}%")
+        st.metric("Conciliación constructora", "Sí" if hay_constructora else "No")
 
     st.markdown(
-        "**Editá la grilla**: hacé clic en una celda con `REVISAR` y escribí "
-        "el valor correcto. Después podés copiar y pegar (`Ctrl+C` / `Ctrl+V`) "
-        "directo a tu papel de trabajo, o descargar el Excel."
+        "Podés editar cualquier celda. Después copiá y pegá la grilla en tu papel "
+        "de trabajo, o descargá el Excel."
     )
 
-    # Configuración de columnas: todas TextColumn para aceptar cualquier formato
-    column_config = {"Concepto": st.column_config.TextColumn("Concepto", disabled=True, width="large")}
-    for col in columnas_meses:
-        column_config[col] = st.column_config.TextColumn(
-            col,
-            help=f"Datos del período {col}",
-            width="small",
-        )
+    column_config = {
+        CONCEPTO_COL: st.column_config.TextColumn(CONCEPTO_COL, disabled=True, width="large")
+    }
+    for col in columnas:
+        column_config[col] = st.column_config.TextColumn(col, width="small")
 
     df_editado = st.data_editor(
         df_grilla,
@@ -566,57 +541,43 @@ if st.session_state.f931_resultados:
         key="grilla_f931",
     )
 
-    # Recalcular Total VIII en vivo basado en lo editado
-    st.divider()
-    st.subheader("Validación")
-
-    fila_total_idx = len(df_editado) - 1  # última fila
+    # Validación: TOTAL VIII vs suma de los códigos VIII (en vivo, sobre lo editado)
+    idx_total = next((i for i, t in enumerate(tipos) if t == "total"), None)
+    idx_viii = [i for i, t in enumerate(tipos) if t == "viii"]
     discrepancias = []
-    for col in columnas_meses:
-        # Sumar los códigos del bloque VIII
-        suma = 0.0
-        algun_invalido = False
-        for codigo in CODIGOS_TOTAL_VIII:
-            # Encontrar la fila del código
-            etiqueta = next((e for e, c, _ in CONCEPTOS_GRILLA if c == codigo), None)
-            if etiqueta:
-                v = df_editado.loc[df_editado["Concepto"] == etiqueta, col].iloc[0]
-                n = parsear_monto_ar(v)
-                if n is None:
-                    algun_invalido = True
-                else:
-                    suma += n
-
-        # Comparar contra el valor de Total VIII en la grilla
-        v_total = df_editado.loc[df_editado["Concepto"] == "TOTAL VIII (suma)", col].iloc[0]
-        n_total = parsear_monto_ar(v_total)
-
-        if not algun_invalido and n_total is not None:
-            if abs(suma - n_total) > 0.01:
-                discrepancias.append((col, suma, n_total))
+    if idx_total is not None:
+        for col in columnas:
+            suma = sum((parsear_monto(df_editado.iloc[i][col]) or 0) for i in idx_viii)
+            total = parsear_monto(df_editado.iloc[idx_total][col])
+            if total is not None and abs(suma - total) > 0.01:
+                discrepancias.append((col, suma, total))
 
     if discrepancias:
-        st.warning(
-            "⚠️ Hay diferencias entre el Total VIII calculado y el de la grilla "
-            "(probablemente edités algún código pero no actualizaste el total):"
-        )
-        for col, calc, mostrado in discrepancias:
-            st.caption(f"   {col}: calculado {calc:,.2f}  vs grilla {mostrado:,.2f}")
+        st.warning("⚠️ El TOTAL VIII no coincide con la suma de los códigos (¿editaste un código sin actualizar el total?):")
+        for col, suma, total in discrepancias:
+            st.caption(f"   {col}: códigos suman {fmt_monto(suma)}  vs  TOTAL {fmt_monto(total)}")
     else:
-        if a_revisar == 0:
-            st.success("✅ Todos los datos completos y consistentes.")
-        else:
-            st.info("ℹ️ Hay celdas en `REVISAR`. Completalas para validar los totales.")
+        st.success("✅ Datos consistentes.")
 
     # Descarga
     st.divider()
     st.subheader("Descargar Excel")
 
+    # Reconstruir las secciones con los valores editados (manteniendo títulos/tipos/orden)
+    pos = 0
+    secciones_export = []
+    for titulo, items in secciones:
+        nuevos = []
+        for etiqueta, tipo, _vals in items:
+            vals_edit = {col: df_editado.iloc[pos][col] for col in columnas}
+            nuevos.append((etiqueta, tipo, vals_edit))
+            pos += 1
+        secciones_export.append((titulo, nuevos))
+
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     nombre_archivo = f"F931_Resumen_{timestamp}.xlsx"
-
     info_cliente = {"razon_social": razon, "cuit": cuit_input}
-    excel_bytes = grilla_a_excel(df_editado, info_cliente)
+    excel_bytes = reporte_a_excel(secciones_export, columnas, info_cliente)
 
     st.download_button(
         label=f"⬇️ Descargar {nombre_archivo}",
@@ -628,6 +589,9 @@ if st.session_state.f931_resultados:
     )
 
     st.caption(
-        "💡 También podés seleccionar las celdas de la grilla de arriba con el "
-        "mouse y copiar (`Ctrl+C`) para pegar directo en tu papel de trabajo de Excel."
+        "💡 También podés seleccionar las celdas de la grilla con el mouse y copiar "
+        "(`Ctrl+C`) para pegar directo en tu papel de trabajo de Excel."
     )
+
+
+main()
