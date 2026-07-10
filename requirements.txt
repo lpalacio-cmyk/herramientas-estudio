@@ -1,20 +1,23 @@
 # ============================================================
 #  herramientas-estudio — dependencias FIJADAS
 # ------------------------------------------------------------
-#  Pensado para desplegar en Python 3.12 (Streamlit Community
-#  Cloud → Advanced settings → Python version = 3.12).
+#  Desplegar en Python 3.12 (Streamlit Community Cloud →
+#  Advanced settings → Python version = 3.12).
 #
-#  Las versiones están CLAVADAS a propósito. No las pases a ">="
-#  ni las "actualices a lo último": en julio/2026 eso hizo que
-#  el entorno derivara a Python 3.14 + numpy 2.5 + pandas 3.0 +
-#  pyarrow 25, y el proceso de Streamlit arrancaba con
-#  Segmentation fault. Este set está probado y arranca estable.
+#  Streamlit va en su versión moderna (1.59.1) para que la
+#  interfaz se vea como corresponde. Lo que se mantiene CLAVADO
+#  y NO hay que tocar es el stack nativo de datos:
+#      numpy / pandas / pyarrow
+#  Ese trío, en su versión del filo y sobre Python 3.14, era lo
+#  que hacía arrancar el proceso con Segmentation fault. Con
+#  estas versiones estables (y Python 3.12) arranca perfecto,
+#  y Streamlit moderno funciona sin problema encima de ellas.
 #
-#  Si algún día querés subir de versión, hacelo de a una y
-#  probando el deploy, no todo junto.
+#  Regla: si actualizás, hacelo de a una y probando el deploy.
+#  Nunca vuelvas a poner ">=" sin techo ni subas Python a 3.14.
 # ============================================================
 
-streamlit==1.41.1
+streamlit==1.59.1
 pandas==2.2.3
 numpy==1.26.4
 pyarrow==18.1.0
