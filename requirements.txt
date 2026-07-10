@@ -1,7 +1,25 @@
-streamlit>=1.40
-pandas>=2.0
-openpyxl>=3.1
-pdfplumber>=0.11.0
-requests>=2.31
-plotly>=5.20
-xlsxwriter>=3.2
+# ============================================================
+#  herramientas-estudio — dependencias FIJADAS
+# ------------------------------------------------------------
+#  Pensado para desplegar en Python 3.12 (Streamlit Community
+#  Cloud → Advanced settings → Python version = 3.12).
+#
+#  Las versiones están CLAVADAS a propósito. No las pases a ">="
+#  ni las "actualices a lo último": en julio/2026 eso hizo que
+#  el entorno derivara a Python 3.14 + numpy 2.5 + pandas 3.0 +
+#  pyarrow 25, y el proceso de Streamlit arrancaba con
+#  Segmentation fault. Este set está probado y arranca estable.
+#
+#  Si algún día querés subir de versión, hacelo de a una y
+#  probando el deploy, no todo junto.
+# ============================================================
+
+streamlit==1.41.1
+pandas==2.2.3
+numpy==1.26.4
+pyarrow==18.1.0
+openpyxl==3.1.5
+pdfplumber==0.11.4
+plotly==5.24.1
+requests==2.32.3
+xlsxwriter==3.2.0
